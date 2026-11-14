@@ -39,6 +39,15 @@ final class WebModel: ObservableObject {
     }
 }
 
+/// 2026-11-15：去掉 iOS 给「网页输入框」自带的键盘工具条（^ v ✓，inputAccessoryView）。
+/// 念宝对比微信（原生输入框没有这条）后确认不要；它同时也是键盘上方那层灰蓝色系统材质的来源。
+/// WebKit 允许子类化 WKWebView 并重写 inputAccessoryView（iOS 13+ 官方允许的玩法，
+/// RN WebView 的 hideKeyboardAccessoryView 同原理）。
+/// ⚠️ 若未来 iOS 改成从内部 WKContentView 取 accessory 导致失效，再考虑 swizzle 方案。
+final class AionWKWebView: WKWebView {
+    override var inputAccessoryView: UIView? { nil }
+}
+
 struct AionWebView: UIViewRepresentable {
     @ObservedObject var model: WebModel
 
@@ -67,7 +76,7 @@ struct AionWebView: UIViewRepresentable {
             )
         )
         config.userContentController.add(context.coordinator, name: AionJSBridge.handlerName)
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = AionWKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
