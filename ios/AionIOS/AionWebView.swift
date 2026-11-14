@@ -71,6 +71,13 @@ struct AionWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
+        // 2026-11-15 iOS 适配：安卓壳是 edge-to-edge（WebViewActivity:
+        // WindowCompat.setDecorFitsSystemWindows(false) + 状态栏/导航栏透明），
+        // iOS 壳原先被 SwiftUI 安全区框住 → 屏幕上下露出 App 白底（念宝的「白框」）。
+        // 这里对齐安卓：WebView 铺满全屏 + UIScrollView 不再叠加安全区 inset，
+        // 避让全部交给网页自己的 env(safe-area-inset-*)（chat.html 有 viewport-fit=cover）。
+        // ⚠️ 配合 ContentView 里 AionWebView 的 .ignoresSafeArea()，缺一个都会再露白边。
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
         model.webView = webView
         AionJSBridge.shared.webView = webView
         // 基址切换回调在 App 层（AionIOSApp.swift）注册：候选切换 → load 新基址。

@@ -18,7 +18,11 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
+            // 2026-11-15 iOS 适配：铺满全屏（对齐安卓壳的 edge-to-edge）。
+            // 旧形态被 SwiftUI 安全区框在中间 → 状态栏 / Home 条下面露出 App 白底，
+            // 也就是念宝截图里上下两条「白框」。安全区避让交给网页 env(safe-area-inset-*)。
             AionWebView(model: webModel)
+                .ignoresSafeArea()
             if webModel.failed {
                 VStack(spacing: 12) {
                     Image(systemName: "wifi.slash")
