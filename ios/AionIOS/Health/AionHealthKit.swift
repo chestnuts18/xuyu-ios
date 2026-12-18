@@ -50,9 +50,32 @@ final class AionHealthKit: ObservableObject {
         .runningGroundContactTime,
         // 耳机音量暴露
         .headphoneAudioExposure,
+        // 2026-12-18 念宝拍板「全部健康数据采集」替代 HAE：
+        // 营养（薄荷健康三餐摘要 → 苹果健康）：膳食能量 + 三元素 + 纤维/糖/水/咖啡因
+        .dietaryEnergyConsumed,
+        .dietaryProtein,
+        .dietaryCarbohydrates,
+        .dietaryFatTotal,
+        .dietaryFiber,
+        .dietarySugar,
+        .dietaryWater,
+        .dietaryCaffeine,
+        // 其它 HAE 曾采、App 之前没采的指标
+        .sixMinuteWalkTestDistance,
+        .bodyFatPercentage,
+        .leanBodyMass,
+        .waistCircumference,
+        // 较新系统才有的类型用 rawValue 构造（部署目标 iOS 16，避免编译期可用性报错）
+        HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierEnvironmentalAudioExposure"),
+        HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierPhysicalEffort"),
+        HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierTimeInDaylight"),
+        HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierStairSpeedUp"),
+        HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierStairSpeedDown"),
+        HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances"),
     ]
 
     private let sleepType: HKCategoryType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis)!
+    private let standHourType: HKCategoryType = HKObjectType.categoryType(forIdentifier: .appleStandHour)!
 
     private var allQuantityTypes: [HKQuantityTypeIdentifier] { frequentTypes + infrequentTypes }
 
@@ -69,6 +92,7 @@ final class AionHealthKit: ObservableObject {
             if let t = HKQuantityType.quantityType(forIdentifier: id) { all.append(t) }
         }
         all.append(sleepType)
+        all.append(standHourType)
         // 授权容错（2026-08-18）：任一类别已授权即视为可用，只传已授权的类型；
         // 旧逻辑要求 14 类全开，缺一类整个上传循环空转
         let granted = all.filter { store.authorizationStatus(for: $0) == .sharingAuthorized }
@@ -85,6 +109,7 @@ final class AionHealthKit: ObservableObject {
             if let t = HKQuantityType.quantityType(forIdentifier: id) { read.insert(t) }
         }
         read.insert(sleepType)
+        read.insert(standHourType)
         AionLogger.shared.log("hk requestAuth begin, types=\(read.count)")
         do {
             try await store.requestAuthorization(toShare: [], read: read)
@@ -107,6 +132,7 @@ final class AionHealthKit: ObservableObject {
             observed.insert(t)
         }
         observed.insert(sleepType)
+        observed.insert(standHourType)
         for type in observed {
             let query = HKObserverQuery(sampleType: type, predicate: nil) { [weak self] _, _, error in
                 guard error == nil else { return }
@@ -141,6 +167,7 @@ final class AionHealthKit: ObservableObject {
         await uploadQuantities(frequentTypes, window: 45 * 60)
         await uploadQuantities(infrequentTypes, window: 24 * 3600)
         await uploadSleep(window: 24 * 3600)
+        await uploadStandHours(window: 24 * 3600)
         await uploadWorkouts(window: 72 * 3600)
         await uploadTodayTotals()
         AionLogger.shared.log("hk upload cycle end, lastInfo=\(lastUploadInfo)")
@@ -301,7 +328,7 @@ final class AionHealthKit: ObservableObject {
     private func uploadSleep(window: TimeInterval) async {
         let end = Date()
         let start = end.addingTimeInterval(-window)
-        let samples = await fetchCategory(from: start, to: end)
+        let samples = await fetchCategory(sleepType, from: start, to: end)
         // 按 endDate 自然日分组（夜间睡眠可能跨天）
         var byDay: [String: [HKCategorySample]] = [:]
         for s in samples {
@@ -364,6 +391,34 @@ final class AionHealthKit: ObservableObject {
         }
     }
 
+    // MARK: - 站立小时（HKCategory appleStandHour → apple_stand_hour；UUID 去重）
+
+    private func uploadStandHours(window: TimeInterval) async {
+        let end = Date()
+        let start = end.addingTimeInterval(-window)
+        let samples = await fetchCategory(standHourType, from: start, to: end)
+        // 只传"站立"小时（stood；idle 不算）——每个站立小时 value=1，服务器 SUM = 站立小时数
+        let fresh = samples.filter {
+            $0.value == HKCategoryValueAppleStandHour.stood.rawValue
+                && !uploadedUUIDs.contains($0.uuid.uuidString)
+        }
+        guard !fresh.isEmpty else { return }
+        let metrics: [[String: Any]] = fresh.map { sample in
+            [
+                "type": "apple_stand_hour",
+                "value": 1.0,
+                "unit": "count",
+                "recorded_at": sample.endDate.timeIntervalSince1970,
+                "source": "aion_ios",
+            ]
+        }
+        if await AionHealthUploader.shared.upload(metrics: metrics) {
+            fresh.forEach { uploadedUUIDs.insert($0.uuid.uuidString) }
+            pruneUploadedUUIDs()
+            lastUploadInfo = "刚上传 \(fresh.count) 条站立小时"
+        }
+    }
+
     private func pruneUploadedUUIDs() {
         if uploadedUUIDs.count > 2000 {
             uploadedUUIDs = Set(uploadedUUIDs.sorted().suffix(1000))
@@ -387,13 +442,13 @@ final class AionHealthKit: ObservableObject {
         }
     }
 
-    private func fetchCategory(from: Date, to: Date) async -> [HKCategorySample] {
+    private func fetchCategory(_ type: HKCategoryType, from: Date, to: Date) async -> [HKCategorySample] {
         await withCheckedContinuation { continuation in
             let predicate = HKQuery.predicateForSamples(
                 withStart: from, end: to, options: .strictStartDate
             )
             let query = HKAnchoredObjectQuery(
-                type: sleepType, predicate: predicate, anchor: nil, limit: HKObjectQueryNoLimit
+                type: type, predicate: predicate, anchor: nil, limit: HKObjectQueryNoLimit
             ) { _, samples, _, _, _ in
                 continuation.resume(returning: (samples as? [HKCategorySample]) ?? [])
             }
@@ -410,6 +465,7 @@ final class AionHealthKit: ObservableObject {
     }
 
     static func typeName(for id: HKQuantityTypeIdentifier) -> String {
+        if let extra = Self.extraTypeName(for: id) { return extra }
         switch id {
         case .heartRate: return "heart_rate"
         case .stepCount: return "step_count"
@@ -435,11 +491,38 @@ final class AionHealthKit: ObservableObject {
         case .runningVerticalOscillation: return "running_vertical_oscillation"
         case .runningGroundContactTime: return "running_ground_contact_time"
         case .headphoneAudioExposure: return "headphone_audio_exposure"
+        // 2026-12-18：营养（薄荷三餐摘要）+ 其它 HAE 曾采指标（补进 App 直采）
+        case .dietaryEnergyConsumed: return "dietary_energy"
+        case .dietaryProtein: return "protein"
+        case .dietaryCarbohydrates: return "carbohydrates"
+        case .dietaryFatTotal: return "total_fat"
+        case .dietaryFiber: return "dietary_fiber"
+        case .dietarySugar: return "dietary_sugar"
+        case .dietaryWater: return "dietary_water"
+        case .dietaryCaffeine: return "dietary_caffeine"
+        case .sixMinuteWalkTestDistance: return "six_minute_walking_test_distance"
+        case .bodyFatPercentage: return "body_fat_percentage"
+        case .leanBodyMass: return "lean_body_mass"
+        case .waistCircumference: return "waist_circumference"
         default: return id.rawValue
         }
     }
 
+    /// 较新系统才有的类型（rawValue 构造，避免 iOS 16 部署目标的可用性编译报错）
+    private static func extraTypeName(for id: HKQuantityTypeIdentifier) -> String? {
+        switch id.rawValue {
+        case "HKQuantityTypeIdentifierEnvironmentalAudioExposure": return "environmental_audio_exposure"
+        case "HKQuantityTypeIdentifierPhysicalEffort": return "physical_effort"
+        case "HKQuantityTypeIdentifierTimeInDaylight": return "time_in_daylight"
+        case "HKQuantityTypeIdentifierStairSpeedUp": return "stair_speed_up"
+        case "HKQuantityTypeIdentifierStairSpeedDown": return "stair_speed_down"
+        case "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances": return "breathing_disturbances"
+        default: return nil
+        }
+    }
+
     static func unitName(for id: HKQuantityTypeIdentifier) -> String {
+        if let extra = Self.extraUnitName(for: id) { return extra }
         switch id {
         case .heartRate, .restingHeartRate, .respiratoryRate, .walkingHeartRateAverage,
              .heartRateRecoveryOneMinute:
@@ -459,11 +542,32 @@ final class AionHealthKit: ObservableObject {
         case .runningVerticalOscillation: return "cm"
         case .runningGroundContactTime: return "ms"
         case .headphoneAudioExposure: return "dBASPL"
+        // 2026-12-18：营养 + 其它 HAE 曾采指标
+        case .dietaryEnergyConsumed: return "kcal"
+        case .dietaryProtein, .dietaryCarbohydrates, .dietaryFatTotal, .dietaryFiber, .dietarySugar: return "g"
+        case .dietaryWater: return "mL"
+        case .dietaryCaffeine: return "mg"
+        case .sixMinuteWalkTestDistance: return "m"
+        case .bodyFatPercentage: return "%"
+        case .leanBodyMass: return "kg"
+        case .waistCircumference: return "m"
         default: return ""
         }
     }
 
+    private static func extraUnitName(for id: HKQuantityTypeIdentifier) -> String? {
+        switch id.rawValue {
+        case "HKQuantityTypeIdentifierEnvironmentalAudioExposure": return "dBASPL"
+        case "HKQuantityTypeIdentifierPhysicalEffort": return "kcal/hr·kg"
+        case "HKQuantityTypeIdentifierTimeInDaylight": return "min"
+        case "HKQuantityTypeIdentifierStairSpeedUp", "HKQuantityTypeIdentifierStairSpeedDown": return "m/s"
+        case "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances": return "count"
+        default: return nil
+        }
+    }
+
     static func unit(for id: HKQuantityTypeIdentifier) -> HKUnit {
+        if let extra = Self.extraUnit(for: id) { return extra }
         switch id {
         case .heartRate, .restingHeartRate, .respiratoryRate, .walkingHeartRateAverage,
              .heartRateRecoveryOneMinute:
@@ -500,8 +604,43 @@ final class AionHealthKit: ObservableObject {
             return HKUnit.secondUnit(with: .milli)
         case .headphoneAudioExposure:
             return .decibelAWeightedSoundPressureLevel()
+        // 2026-12-18：营养 + 其它 HAE 曾采指标
+        case .dietaryEnergyConsumed:
+            return .kilocalorie()
+        case .dietaryProtein, .dietaryCarbohydrates, .dietaryFatTotal, .dietaryFiber, .dietarySugar:
+            return .gram()
+        case .dietaryWater:
+            return HKUnit.literUnit(with: .milli)
+        case .dietaryCaffeine:
+            return HKUnit.gramUnit(with: .milli)
+        case .sixMinuteWalkTestDistance:
+            return .meter()
+        case .bodyFatPercentage:
+            return .percent()
+        case .leanBodyMass:
+            return HKUnit.gramUnit(with: .kilo)
+        case .waistCircumference:
+            return .meter()
         default:
             return .count()
+        }
+    }
+
+    private static func extraUnit(for id: HKQuantityTypeIdentifier) -> HKUnit? {
+        switch id.rawValue {
+        case "HKQuantityTypeIdentifierEnvironmentalAudioExposure":
+            return .decibelAWeightedSoundPressureLevel()
+        case "HKQuantityTypeIdentifierPhysicalEffort":
+            return HKUnit.kilocalorie().unitDivided(by: .hour())
+                .unitDivided(by: HKUnit.gramUnit(with: .kilo))
+        case "HKQuantityTypeIdentifierTimeInDaylight":
+            return .minute()
+        case "HKQuantityTypeIdentifierStairSpeedUp", "HKQuantityTypeIdentifierStairSpeedDown":
+            return HKUnit.meter().unitDivided(by: .second())
+        case "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances":
+            return .count()
+        default:
+            return nil
         }
     }
 }
