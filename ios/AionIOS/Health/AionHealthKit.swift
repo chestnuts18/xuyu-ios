@@ -11,10 +11,13 @@ final class AionHealthKit: ObservableObject {
     @Published var authorized = false
     @Published var lastUploadInfo = "尚未上传"
     private var foregroundLoopStarted = false
-    private var uploadedUUIDs: Set<String> = []
+    private var uploadedUUIDTimestamps: [String: TimeInterval] = [:]
     private var uploadedSleepSignatures: [String: String] = [:]
-    private let uuidKey = "health_uploaded_uuids"
+    private var queryAnchorData: [String: Data] = [:]
+    private let legacyUUIDKey = "health_uploaded_uuids"
+    private let uuidTimestampsKey = "health_uploaded_uuid_timestamps"
     private let sleepKey = "health_uploaded_sleep_signatures"
+    private let queryAnchorsKey = "health_query_anchors_v1"
 
     /// 高频：45 分钟窗口（Watch 同步快）
     private let frequentTypes: [HKQuantityTypeIdentifier] = [
@@ -80,8 +83,16 @@ final class AionHealthKit: ObservableObject {
     private var allQuantityTypes: [HKQuantityTypeIdentifier] { frequentTypes + infrequentTypes }
 
     private init() {
-        uploadedUUIDs = Set(UserDefaults.standard.stringArray(forKey: uuidKey) ?? [])
+        if let savedTs = UserDefaults.standard.dictionary(forKey: uuidTimestampsKey) as? [String: TimeInterval] {
+            uploadedUUIDTimestamps = savedTs
+        } else if let legacy = UserDefaults.standard.stringArray(forKey: legacyUUIDKey), !legacy.isEmpty {
+            let now = Date().timeIntervalSince1970
+            uploadedUUIDTimestamps = Dictionary(uniqueKeysWithValues: legacy.map { ($0, now) })
+            UserDefaults.standard.set(uploadedUUIDTimestamps, forKey: uuidTimestampsKey)
+            UserDefaults.standard.removeObject(forKey: legacyUUIDKey)
+        }
         uploadedSleepSignatures = UserDefaults.standard.dictionary(forKey: sleepKey) as? [String: String] ?? [:]
+        queryAnchorData = UserDefaults.standard.dictionary(forKey: queryAnchorsKey) as? [String: Data] ?? [:]
         uploadedWorkoutUUIDs = Set(UserDefaults.standard.stringArray(forKey: workoutUUIDKey) ?? [])
         refreshAuthStatus()
     }
@@ -186,6 +197,11 @@ final class AionHealthKit: ObservableObject {
         .flightsClimbed,
         .appleStandTime,
         .appleExerciseTime,
+        // 2026-12-20：把饮食热量与三元素纳入今日累计直出，与健康App/薄荷同口径（source=aion_summary）
+        .dietaryEnergyConsumed,
+        .dietaryProtein,
+        .dietaryCarbohydrates,
+        .dietaryFatTotal,
     ]
 
     private func uploadTodayTotals() async {
@@ -299,9 +315,13 @@ final class AionHealthKit: ObservableObject {
             guard let type = HKQuantityType.quantityType(forIdentifier: id) else { continue }
             // 不再逐类 guard authorizationStatus——iOS 26.6 读接口 bug（UI 全绿但 API 返回 denied），
             // 授权真不在时 query 返回空，无害
-            let samples = await fetchQuantity(type: type, from: start, to: end)
-            let fresh = samples.filter { !uploadedUUIDs.contains($0.uuid.uuidString) }
-            guard !fresh.isEmpty else { continue }
+            let savedAnchor = loadAnchor(for: id.rawValue)
+            let (samples, newAnchor) = await fetchQuantity(type: type, from: start, to: end, anchor: savedAnchor)
+            let fresh = samples.filter { uploadedUUIDTimestamps[$0.uuid.uuidString] == nil }
+            if fresh.isEmpty {
+                saveAnchor(newAnchor, for: id.rawValue)
+                continue
+            }
             AionLogger.shared.log("hk fetch \(Self.typeName(for: id)): total=\(samples.count) fresh=\(fresh.count)")
             let unit = Self.unit(for: id)
             let metrics: [[String: Any]] = fresh.map { sample in
@@ -316,8 +336,8 @@ final class AionHealthKit: ObservableObject {
                 ]
             }
             if await AionHealthUploader.shared.upload(metrics: metrics) {
-                fresh.forEach { uploadedUUIDs.insert($0.uuid.uuidString) }
-                pruneUploadedUUIDs()
+                recordUploadedUUIDs(fresh.map { $0.uuid.uuidString })
+                saveAnchor(newAnchor, for: id.rawValue)
                 lastUploadInfo = "刚上传 \(fresh.count) 条样本"
             }
         }
@@ -400,7 +420,7 @@ final class AionHealthKit: ObservableObject {
         // 只传"站立"小时（stood；idle 不算）——每个站立小时 value=1，服务器 SUM = 站立小时数
         let fresh = samples.filter {
             $0.value == HKCategoryValueAppleStandHour.stood.rawValue
-                && !uploadedUUIDs.contains($0.uuid.uuidString)
+                && uploadedUUIDTimestamps[$0.uuid.uuidString] == nil
         }
         guard !fresh.isEmpty else { return }
         let metrics: [[String: Any]] = fresh.map { sample in
@@ -413,30 +433,55 @@ final class AionHealthKit: ObservableObject {
             ]
         }
         if await AionHealthUploader.shared.upload(metrics: metrics) {
-            fresh.forEach { uploadedUUIDs.insert($0.uuid.uuidString) }
-            pruneUploadedUUIDs()
+            recordUploadedUUIDs(fresh.map { $0.uuid.uuidString })
             lastUploadInfo = "刚上传 \(fresh.count) 条站立小时"
         }
     }
 
-    private func pruneUploadedUUIDs() {
-        if uploadedUUIDs.count > 2000 {
-            uploadedUUIDs = Set(uploadedUUIDs.sorted().suffix(1000))
+    /// 按写入时间 FIFO 淘汰最老的 UUID（替代按字符串字典序淘汰导致旧样本反复重传的 bug）
+    private func recordUploadedUUIDs(_ uuids: [String]) {
+        let now = Date().timeIntervalSince1970
+        for uuid in uuids {
+            uploadedUUIDTimestamps[uuid] = now
         }
-        UserDefaults.standard.set(Array(uploadedUUIDs), forKey: uuidKey)
+        if uploadedUUIDTimestamps.count > 3000 {
+            let kept = uploadedUUIDTimestamps.sorted { $0.value < $1.value }.suffix(2000)
+            uploadedUUIDTimestamps = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        UserDefaults.standard.set(uploadedUUIDTimestamps, forKey: uuidTimestampsKey)
+    }
+
+    private func loadAnchor(for key: String) -> HKQueryAnchor? {
+        guard let data = queryAnchorData[key] else { return nil }
+        return try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: data)
+    }
+
+    private func saveAnchor(_ anchor: HKQueryAnchor?, for key: String) {
+        guard let anchor = anchor,
+              let data = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) else {
+            return
+        }
+        queryAnchorData[key] = data
+        UserDefaults.standard.set(queryAnchorData, forKey: queryAnchorsKey)
     }
 
     // MARK: - 拉取
 
-    private func fetchQuantity(type: HKQuantityType, from: Date, to: Date) async -> [HKQuantitySample] {
+    private func fetchQuantity(
+        type: HKQuantityType, from: Date, to: Date, anchor: HKQueryAnchor?
+    ) async -> ([HKQuantitySample], HKQueryAnchor?) {
         await withCheckedContinuation { continuation in
             let predicate = HKQuery.predicateForSamples(
                 withStart: from, end: to, options: .strictStartDate
             )
             let query = HKAnchoredObjectQuery(
-                type: type, predicate: predicate, anchor: nil, limit: HKObjectQueryNoLimit
-            ) { _, samples, _, _, _ in
-                continuation.resume(returning: (samples as? [HKQuantitySample]) ?? [])
+                type: type, predicate: predicate, anchor: anchor, limit: HKObjectQueryNoLimit
+            ) { _, samples, _, newAnchor, error in
+                if error != nil {
+                    continuation.resume(returning: ([], nil))
+                    return
+                }
+                continuation.resume(returning: ((samples as? [HKQuantitySample]) ?? [], newAnchor))
             }
             store.execute(query)
         }
