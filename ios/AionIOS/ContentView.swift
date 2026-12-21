@@ -44,7 +44,7 @@ struct ContentView: View {
                     Text("走哪条路")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
                         ForEach(RoutePreference.allCases) { pref in
                             Button {
                                 routeBusy = true
@@ -68,8 +68,10 @@ struct ContentView: View {
                                             .frame(width: 6, height: 6)
                                     }
                                     Text(pref.displayName)
+                                        .lineLimit(1)
                                 }
                                     .font(.caption)
+                                    .frame(maxWidth: .infinity)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
                                     .background(

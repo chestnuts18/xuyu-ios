@@ -113,8 +113,8 @@ jobs:
         working-directory: ios
         run: |
           # MonitorExtension target 已从工程移除（B3 已死 + profile 未随证书轮换更新）
-          # AION_TUNNEL_TOKEN 前缀 = 构建设置 → Info.plist $(AION_TUNNEL_TOKEN) 展开
-          AION_TUNNEL_TOKEN="${{ secrets.AION_TUNNEL_TOKEN }}" xcodebuild archive \
+          # AION_TUNNEL_TOKEN / AION_CN_HOST 前缀 = 构建设置 → Info.plist $(...) 展开
+          AION_TUNNEL_TOKEN="${{ secrets.AION_TUNNEL_TOKEN }}" AION_CN_HOST="${{ secrets.AION_CN_HOST }}" xcodebuild archive \
             -project AionIOS.xcodeproj \
             -scheme AionIOS \
             -configuration Release \

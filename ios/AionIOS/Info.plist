@@ -22,6 +22,8 @@
 	<string>1</string>
 	<key>AION_TUNNEL_TOKEN</key>
 	<string>$(AION_TUNNEL_TOKEN)</string>
+	<key>AION_CN_HOST</key>
+	<string>$(AION_CN_HOST)</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>让 Aion 知道你在哪，用于定位守护和附近推荐</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>

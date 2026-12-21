@@ -12,6 +12,10 @@ final class WebModel: ObservableObject {
 
     @Published var failed = false
     weak var webView: WKWebView?
+    var isAppActive: Bool = true
+    var isPageLoaded: Bool = false
+    var pendingRouteURL: URL?
+    private var idleRetryTask: Task<Void, Never>?
     // 重载冷却（2026-08-25 频闪修复）：WebKit 在 provisional 导航失败后
     // 自带 reload-frame 恢复，delegate 再无条件 load/reload 会形成无限重载
     // 循环（Apple 论坛确认的经典模式）——两次恢复/重载之间至少间隔数秒。
@@ -36,6 +40,177 @@ final class WebModel: ObservableObject {
             return (result["message"] as? String) ?? "这条线路现在连不上"
         }
         return nil
+    }
+
+    /// 线路切换入口（2026-12-21 对齐上游 AutoRoute）：
+    /// - manual=true：用户手动点击切换，立刻更新注入脚本并重载；
+    /// - !isAppActive 或 (!urgent && isPageLoaded)：暂存到 pendingRouteURL，等下次空闲回前台无感切换；
+    /// - urgent && isPageLoaded：先查 canAionAutoSwitchRoute()，空闲即切，忙则暂存并温和复查。
+    @MainActor
+    func applyRouteSwitch(to url: URL, urgent: Bool, manual: Bool) {
+        guard let webView else { return }
+        if !manual && APIClient.sameOrigin(webView.url, url) {
+            pendingRouteURL = nil
+            idleRetryTask?.cancel()
+            return
+        }
+        if manual {
+            performWebViewSwitch(to: url, routePathOverride: nil)
+            return
+        }
+        if !isAppActive {
+            pendingRouteURL = url
+            AionLogger.shared.log("webview deferSwitch(bg) \(url.absoluteString)")
+            return
+        }
+        if !urgent && isPageLoaded {
+            pendingRouteURL = url
+            AionLogger.shared.log("webview deferSwitch(idle) \(url.absoluteString)")
+            return
+        }
+        if !isPageLoaded {
+            performWebViewSwitch(to: url, routePathOverride: nil)
+            return
+        }
+        Task { @MainActor in
+            let state = await self.queryRouteSwitchState()
+            if state.canSwitch {
+                self.performWebViewSwitch(to: url, routePathOverride: state.routePath)
+            } else {
+                self.pendingRouteURL = url
+                AionLogger.shared.log("webview deferSwitch(busy) \(url.absoluteString)")
+                self.scheduleIdleRetry(for: url)
+            }
+        }
+    }
+
+    /// 回到前台时检查是否有挂起的待切线路；返回是否已执行重载。
+    @MainActor
+    func processPendingRouteOnResume() async -> Bool {
+        guard let pending = pendingRouteURL else { return false }
+        guard let webView else { return false }
+        if APIClient.sameOrigin(webView.url, pending) {
+            pendingRouteURL = nil
+            idleRetryTask?.cancel()
+            return false
+        }
+        let state = await queryRouteSwitchState()
+        guard state.canSwitch else {
+            scheduleIdleRetry(for: pending)
+            return false
+        }
+        performWebViewSwitch(to: pending, routePathOverride: state.routePath)
+        return true
+    }
+
+    /// 回到前台后自动检查并补连 WS、同步最新对话/聊天室（对齐上游 ForegroundResumeSyncScript）。
+    @MainActor
+    func runForegroundResumeSync() {
+        guard let webView, isPageLoaded else { return }
+        let js = """
+        (function(){
+          try {
+            function syncMsgs(w){ try{ w && typeof w.onAionNativeMessages==='function' && w.onAionNativeMessages(); }catch(e){} }
+            syncMsgs(window);
+            document.querySelectorAll('iframe').forEach(function(f){ syncMsgs(f.contentWindow); });
+            function checkSock(w){ try{ w && typeof w.aionCheckSocket==='function' && w.aionCheckSocket(); }catch(e){} }
+            checkSock(window);
+            document.querySelectorAll('iframe').forEach(function(f){ checkSock(f.contentWindow); });
+            var needsReconnect = (typeof ws === 'undefined' || !ws || ws.readyState !== 1);
+            if (typeof window.aionCheckSocket !== 'function' && needsReconnect && typeof connectWS === 'function') {
+              connectWS();
+            }
+            setTimeout(function(){
+              try {
+                if (typeof refreshCurrentConversationFromServer === 'function') {
+                  refreshCurrentConversationFromServer({scroll:true, reason:'ios_resume'});
+                }
+                function refreshChatroom(win){
+                  try {
+                    if (win && typeof win.refreshCurrentChatroomFromServer === 'function') {
+                      win.refreshCurrentChatroomFromServer({scroll:true, reason:'ios_resume'});
+                    }
+                  } catch(e){}
+                }
+                refreshChatroom(window);
+                document.querySelectorAll('iframe').forEach(function(frame){
+                  refreshChatroom(frame.contentWindow);
+                });
+              } catch(e){}
+            }, 300);
+          } catch(e){}
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    @MainActor
+    private func scheduleIdleRetry(for targetURL: URL) {
+        idleRetryTask?.cancel()
+        idleRetryTask = Task { @MainActor [weak self] in
+            for _ in 0..<5 {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                guard self.isAppActive,
+                      let pending = self.pendingRouteURL,
+                      pending == targetURL else { return }
+                let state = await self.queryRouteSwitchState()
+                if state.canSwitch {
+                    self.performWebViewSwitch(to: pending, routePathOverride: state.routePath)
+                    return
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func queryRouteSwitchState() async -> (canSwitch: Bool, routePath: String?) {
+        guard let webView, isPageLoaded else { return (true, nil) }
+        let js = """
+        (function(){
+          try {
+            return JSON.stringify({
+              can: typeof window.canAionAutoSwitchRoute === 'function' ? !!window.canAionAutoSwitchRoute() : true,
+              path: typeof window.getAionCurrentRoutePath === 'function' ? String(window.getAionCurrentRoutePath() || '') : ''
+            });
+          } catch(e) {
+            return JSON.stringify({can:true, path:''});
+          }
+        })()
+        """
+        do {
+            let raw = try await webView.evaluateJavaScript(js)
+            guard let str = raw as? String,
+                  let data = str.data(using: .utf8),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return (true, nil)
+            }
+            let can = (obj["can"] as? Bool) ?? true
+            let path = obj["path"] as? String
+            return (can, path)
+        } catch {
+            return (true, nil)
+        }
+    }
+
+    @MainActor
+    private func performWebViewSwitch(to url: URL, routePathOverride: String?) {
+        guard let webView else { return }
+        pendingRouteURL = nil
+        idleRetryTask?.cancel()
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(
+            source: AionJSBridge.injectScript
+                .replacingOccurrences(of: "{{AION_TOKEN}}", with: APIClient.shared.currentToken ?? ""),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        let target = APIClient.shared.urlForRoutePath(routePathOverride, fallbackCurrent: webView.url, base: url)
+        isPageLoaded = false
+        failed = false
+        AionLogger.shared.log("webview routeReload \(target.absoluteString) (from \(webView.url?.absoluteString ?? "nil"))")
+        webView.load(URLRequest(url: target))
     }
 }
 
@@ -126,6 +301,7 @@ struct AionWebView: UIViewRepresentable {
                 }
             }
             Task { @MainActor in
+                self.parent.model.isPageLoaded = true
                 self.parent.model.failed = false
                 APIClient.shared.markVerified()
             }
@@ -142,11 +318,11 @@ struct AionWebView: UIViewRepresentable {
             guard (error as NSError).code != NSURLErrorCancelled else { return }
             AionLogger.shared.log("webview didFailProvisional url=\(webView.url?.absoluteString ?? "nil") err=\((error as NSError).code)")
             Task { @MainActor in
-                // 基址挂了：跳过当前候选，探测下一个（家里 LAN → 出门 TS → CF 自动切换）。
+                self.parent.model.isPageLoaded = false
+                // 基址挂了：跳过当前候选，探测下一个（家里 LAN → 国内中转 → CF 自动切换）。
                 // 固定线路时 retryAfterFailure 返回 nil（不偷偷换线）→ 显示重试页让用户自己选。
                 if let url = await APIClient.shared.retryAfterFailure() {
-                    let target = APIClient.shared.urlPreservingPath(from: webView.url, base: url)
-                    webView.load(URLRequest(url: target))
+                    self.parent.model.applyRouteSwitch(to: url, urgent: true, manual: false)
                 } else {
                     self.parent.model.failed = true
                 }

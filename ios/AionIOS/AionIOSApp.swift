@@ -75,28 +75,11 @@ struct AionIOSApp: App {
         WindowGroup {
             ContentView()
                 .onAppear {
-                    // 网络层：探测家里局域网/出门 Tailscale
+                    // 网络层：探测家里局域网/国内中转/CF 隧道
                     APIClient.shared.start()
-                    // 基址切换后 WebView 跟随重载。
-                    // 隧道 token 随候选变化（LAN/TS 空、CF 有）→ 重注册注入脚本
-                    // （新 token 替换 {{AION_TOKEN}}）再 load 新基址，否则新页面
-                    // 拿到的还是旧 token，CF 下 fetch/XHR 补不上头（2026-08-25）
-                    APIClient.shared.onBaseURLChanged = { url in
-                        guard let webView = AionJSBridge.shared.webView else { return }
-                        let controller = webView.configuration.userContentController
-                        controller.removeAllUserScripts()
-                        controller.addUserScript(WKUserScript(
-                            source: AionJSBridge.injectScript
-                                .replacingOccurrences(of: "{{AION_TOKEN}}", with: APIClient.shared.currentToken ?? ""),
-                            injectionTime: .atDocumentStart,
-                            forMainFrameOnly: false
-                        ))
-                        // 2026-09-21：换线路时保留当前页面路径（/chat 换完还在 /chat）。
-                        // 旧行为是 load 根地址 = 换一次线就从聊天页踢回图标主界面
-                        //（9/20 晚上 28 分钟被踢 12 次，念宝报的「聊着聊着崩回主界面」）。
-                        let target = APIClient.shared.urlPreservingPath(from: webView.url, base: url)
-                        AionLogger.shared.log("webview routeReload \(target.absoluteString) (from \(webView.url?.absoluteString ?? "nil"))")
-                        webView.load(URLRequest(url: target))
+                    // 基址切换后由 WebModel 决定立即重载或等空闲无感切换（绝不打断打字/通话/玩具）
+                    APIClient.shared.onBaseURLChanged = { url, urgent, manual in
+                        WebModel.shared.applyRouteSwitch(to: url, urgent: urgent, manual: manual)
                     }
                     // 2026-10-25：锁定线路探不通 → 弹重试页问用户要不要换线。
                     // 旧行为：出门后页面是家里加载好的，断网不产生任何导航失败，
@@ -137,17 +120,25 @@ struct AionIOSApp: App {
                 // 回前台再同步（从后台切回来、解锁后回到 App 都会走这里）。
                 // ⚠️ iOS 16 兼容写法（单参数闭包）；iOS 17+ 上这个重载已废弃但仍可用。
                 .onChange(of: scenePhase) { phase in
-                    if phase == .active { syncSystemAlarms(reason: "scene") }
-                    // 回前台收掉外出监控的画中画小窗（系统不会自己收，见模块内注释）
-                    if phase == .active {
+                    let active = (phase == .active)
+                    WebModel.shared.isAppActive = active
+                    if active {
+                        syncSystemAlarms(reason: "scene")
                         AionPhoneCameraModule.shared.dismissPictureInPictureIfActive()
+                        Task { @MainActor in
+                            let switched = await WebModel.shared.processPendingRouteOnResume()
+                            if !switched {
+                                WebModel.shared.runForegroundResumeSync()
+                            }
+                            APIClient.shared.onAppBecameActive()
+                        }
                     }
                     // 网页的「App 在前台」标记 —— 监控页的手机预览靠它决定开不开摄像头
                     // （camera.html `_phoneAppForeground`）。安卓 WebViewActivity 一直在发
                     // （onResume/onPause），iOS 此前**从没发过** → 标记恒 false → 预览永远黑的
                     // （2026-09-22 查实：日志里进过监控页却一条 camera started 都没有）。
                     AionJSBridge.shared.callWebFunctionBool(
-                        "onAionAppForegroundChanged", phase == .active)
+                        "onAionAppForegroundChanged", active)
                 }
         }
     }
