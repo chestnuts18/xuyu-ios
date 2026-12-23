@@ -42,6 +42,15 @@ final class CameraSharedState: @unchecked Sendable {
         _rotatedH = rotatedH
     }
 
+    func clearFrame() {
+        lock.lock(); defer { lock.unlock() }
+        _latestFrame = ""
+        _lastFrameAt = 0
+        _rotatedW = 0
+        _rotatedH = 0
+        _lastEncodeAt = 0
+    }
+
     var frame: (b64: String, at: Double, w: Int, h: Int) {
         lock.lock(); defer { lock.unlock() }
         return (_latestFrame, _lastFrameAt, _rotatedW, _rotatedH)
@@ -69,15 +78,12 @@ final class AionCameraModule: NSObject {
 
     private let session = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
-    private let photoOutput = AVCapturePhotoOutput()
     private let encodeQueue = DispatchQueue(label: "aion.camera.encode")
     /// 与全局 Holder 同一实例：主线程读侧 / encodeQueue 写侧共享一份状态
     private var state: CameraSharedState { CameraSharedStateHolder.shared.state }
 
     private(set) var facing = "user"
     private(set) var running = false
-
-    private var pendingPhotoDelegate: PhotoCaptureDelegate?
 
     override private init() { super.init() }
 
@@ -95,6 +101,9 @@ final class AionCameraModule: NSObject {
         case "setZoom":
             setZoom(Double(args["zoom"] as? Double ?? 1.0))
             return true
+        case "takeSystemPhoto":
+            let f = String(args["facing"] as? String ?? "environment")
+            return await AionSystemCameraPicker.shared.takePhoto(facing: f)
         default:
             return nil
         }
@@ -124,10 +133,12 @@ final class AionCameraModule: NSObject {
     }
 
     func stop() {
-        guard running else { return }
-        session.stopRunning()
-        running = false
-        AionJSBridge.shared.pushCachePartial(["cameraRunning": false])
+        if running {
+            session.stopRunning()
+            running = false
+            AionJSBridge.shared.pushCachePartial(["cameraRunning": false])
+        }
+        state.clearFrame()
     }
 
     func setZoom(_ z: Double) {
@@ -155,37 +166,31 @@ final class AionCameraModule: NSObject {
         state.frame.h
     }
 
-    /// 同步拍照：阻塞主线程等拍照完成（一次性动作，对齐安卓 sync 语义）
-    /// 超时/空结果兜底到最新预览帧——拍照永不空手而归（2026-09-07 念宝实测拍照失败）
+    /// 同步拍照：直接取最新预览帧（不阻塞主线程死锁 AVCapturePhotoOutput；
+    /// 刚启动首帧未到达时做轻量短轮询，最多 0.35s）
     func captureSync() -> String {
         guard running else { return "" }
-        let sem = DispatchSemaphore(value: 0)
-        var result = ""
-        let settings = AVCapturePhotoSettings()
-        let delegate = PhotoCaptureDelegate { b64 in
-            result = b64
-            sem.signal()
+        var b64 = state.frame.b64
+        if b64.isEmpty {
+            let deadline = CACurrentMediaTime() + 0.35
+            while b64.isEmpty && CACurrentMediaTime() < deadline {
+                Thread.sleep(forTimeInterval: 0.03)
+                b64 = state.frame.b64
+            }
         }
-        pendingPhotoDelegate = delegate  // 强持有到回调完成
-        photoOutput.capturePhoto(with: settings, delegate: delegate)
-        if sem.wait(timeout: .now() + 5) == .timedOut {
-            pendingPhotoDelegate = nil
-            AionLogger.shared.log("photo capture timed out, fallback to preview frame")
-            return state.frame.b64
+        if b64.isEmpty {
+            AionLogger.shared.log("photo capture empty(frame)")
+        } else {
+            AionLogger.shared.log("photo capture ok(frame) bytes=\(b64.count)")
         }
-        pendingPhotoDelegate = nil
-        if result.isEmpty {
-            AionLogger.shared.log("photo capture empty, fallback to preview frame")
-            return state.frame.b64
-        }
-        AionLogger.shared.log("photo capture ok bytes=\(result.count)")
-        return result
+        return b64
     }
 
     // MARK: - 会话配置
 
-    private func currentDevice() -> AVCaptureDevice? {
-        let pos: AVCaptureDevice.Position = facing == "environment" ? .back : .front
+    private func currentDevice(for targetFacing: String? = nil) -> AVCaptureDevice? {
+        let f = targetFacing ?? facing
+        let pos: AVCaptureDevice.Position = f == "environment" ? .back : .front
         return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: pos)
     }
 
@@ -193,11 +198,15 @@ final class AionCameraModule: NSObject {
         if running, facingIn == facing {
             return  // 已在跑且朝向一致
         }
-        if running { session.stopRunning() }
+        if running {
+            session.stopRunning()
+            running = false
+        }
+        state.clearFrame()
         session.beginConfiguration()
         session.sessionPreset = .high  // 720p：预览/拍照画质（2026-09-07 念宝嫌糊，480p→720p）
         for input in session.inputs { session.removeInput(input) }
-        guard let device = currentDevice() else {
+        guard let device = currentDevice(for: facingIn) else {
             session.commitConfiguration()
             throw CameraError.noDevice
         }
@@ -213,7 +222,6 @@ final class AionCameraModule: NSObject {
             ]
             videoOutput.setSampleBufferDelegate(self, queue: encodeQueue)
             if session.canAddOutput(videoOutput) { session.addOutput(videoOutput) }
-            if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         }
         session.commitConfiguration()
         facing = facingIn
@@ -262,7 +270,7 @@ extension AionCameraModule: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let b64 = Self.encodeJPEG(pixelBuffer, facing: facing) else { return }
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
-        AionCameraModule.sharedStateStoreFrame(b64: b64, rotatedW: h, rotatedH: w)
+        AionCameraModule.sharedStateStoreFrame(b64: b64, rotatedW: w, rotatedH: h)
     }
 
     nonisolated static func sharedStateForEncode() -> (shouldEncode: Bool, consumers: [(CVPixelBuffer, CMTime) -> Void]) {
@@ -282,7 +290,7 @@ extension AionCameraModule: AVCaptureVideoDataOutputSampleBufferDelegate {
     /// 念宝确认正确方向后在此处固定 orientation。
     nonisolated static func encodeJPEG(_ pixelBuffer: CVPixelBuffer, facing: String) -> String? {
         let ci = CIImage(cvPixelBuffer: pixelBuffer)
-        let context = CIContext()
+        let context = CameraSharedStateHolder.shared.ciContext
         guard let cg = context.createCGImage(ci, from: ci.extent) else { return nil }
         let image = UIImage(cgImage: cg, scale: 1, orientation: .up)
         guard let data = image.jpegData(compressionQuality: 0.7) else { return nil }
@@ -290,29 +298,9 @@ extension AionCameraModule: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 }
 
-/// 全局单例共享帧状态（避免非隔离回调访问 @MainActor 模块的单例）
+/// 全局单例共享帧状态与复用 CIContext（避免非隔离回调访问 @MainActor 模块的单例或反复新建 CIContext）
 final class CameraSharedStateHolder: @unchecked Sendable {
     static let shared = CameraSharedStateHolder()
     let state = CameraSharedState()
-}
-
-/// 拍照回调委托（callback 在 AVFoundation 内部队列，signal 不阻塞主线程）
-final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
-    private let onDone: (String) -> Void
-
-    init(onDone: @escaping (String) -> Void) {
-        self.onDone = onDone
-    }
-
-    func photoOutput(
-        _ output: AVCapturePhotoOutput,
-        didFinishProcessingPhoto photo: AVCapturePhoto,
-        error: Error?
-    ) {
-        guard error == nil, let data = photo.fileDataRepresentation() else {
-            onDone("")
-            return
-        }
-        onDone(data.base64EncodedString())
-    }
+    let ciContext = CIContext()
 }

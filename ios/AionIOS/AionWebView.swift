@@ -367,6 +367,24 @@ struct AionWebView: UIViewRepresentable {
             return nil
         }
 
+        // 网页媒体权限代理：HTTPS 隧道域下免重复弹窗
+        @available(iOS 15.0, *)
+        func webView(
+            _ webView: WKWebView,
+            requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+            initiatedByFrame frame: WKFrameInfo,
+            type: WKMediaCaptureType,
+            decisionHandler: @escaping (WKPermissionDecision) -> Void
+        ) {
+            let allowedHost = APIClient.shared.baseURL.host?.lowercased()
+            let reqHost = origin.host.lowercased()
+            if reqHost == allowedHost || reqHost.hasSuffix(".kuriyu.love") || reqHost == "192.168.3.218" || reqHost == "100.73.222.35" {
+                decisionHandler(.grant)
+            } else {
+                decisionHandler(.prompt)
+            }
+        }
+
         static func present(_ alert: UIAlertController, on webView: WKWebView) {
             var responder: UIResponder? = webView
             while let next = responder?.next {

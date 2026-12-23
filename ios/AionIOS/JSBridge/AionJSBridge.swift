@@ -118,16 +118,17 @@ final class AionJSBridge {
         } catch(e) {}
       };
 
-      // JS→原生：postMessage + promise 封装（30 秒兜底超时）
+      // JS→原生：postMessage + promise 封装（默认 30 秒兜底超时，可传 timeoutMs）
       var reqSeq = 0, pending = {};
-      root.__aionCall = function(bridge, action, args) {
+      root.__aionCall = function(bridge, action, args, timeoutMs) {
         var id = ++reqSeq;
+        var ms = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : 30000;
         try {
           window.webkit.messageHandlers.aionBridge.postMessage({id:id, bridge:bridge, action:action, args:args || {}});
         } catch(e) { return Promise.resolve(undefined); }
         return new Promise(function(resolve){
           pending[id] = resolve;
-          setTimeout(function(){ if (pending[id]) { delete pending[id]; resolve(undefined); } }, 30000);
+          setTimeout(function(){ if (pending[id]) { delete pending[id]; resolve(undefined); } }, ms);
         });
       };
       root.__aionResolve = function(id, result) {
@@ -181,6 +182,7 @@ final class AionJSBridge {
         stop: function(){ return root.__aionCall('camera','stop'); },
         flip: function(){ return root.__aionCall('camera','flip'); },
         setZoom: function(z){ return root.__aionCall('camera','setZoom',{zoom:z}); },
+        takeSystemPhoto: function(facing){ return root.__aionCall('camera','takeSystemPhoto',{facing:facing || 'environment'}, 600000); },
         getFrame: function(){ return aionSync('camera:getFrame'); },
         capture: function(){ return aionSync('camera:capture'); },
         isRunning: function(){ return aionSync('camera:isRunning') === '1'; },
