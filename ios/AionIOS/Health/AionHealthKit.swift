@@ -104,6 +104,7 @@ final class AionHealthKit: ObservableObject {
         }
         all.append(sleepType)
         all.append(standHourType)
+        all.append(HKObjectType.workoutType())
         // 授权容错（2026-08-18）：任一类别已授权即视为可用，只传已授权的类型；
         // 旧逻辑要求 14 类全开，缺一类整个上传循环空转
         let granted = all.filter { store.authorizationStatus(for: $0) == .sharingAuthorized }
@@ -121,6 +122,7 @@ final class AionHealthKit: ObservableObject {
         }
         read.insert(sleepType)
         read.insert(standHourType)
+        read.insert(HKObjectType.workoutType())
         AionLogger.shared.log("hk requestAuth begin, types=\(read.count)")
         do {
             try await store.requestAuthorization(toShare: [], read: read)
@@ -144,6 +146,7 @@ final class AionHealthKit: ObservableObject {
         }
         observed.insert(sleepType)
         observed.insert(standHourType)
+        observed.insert(HKObjectType.workoutType())
         for type in observed {
             let query = HKObserverQuery(sampleType: type, predicate: nil) { [weak self] _, _, error in
                 guard error == nil else { return }
