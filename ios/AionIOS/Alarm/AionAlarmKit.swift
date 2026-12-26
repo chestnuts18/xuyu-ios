@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AlarmKit
+import AppIntents
 
 /// AlarmKit 闹钟元数据。
 /// AlarmKit 要求 metadata 必须给一个**具体类型**（省不成 Never），哪怕不带任何数据。
@@ -38,6 +39,8 @@ final class AionAlarmKit {
         let id: String
         let triggerAt: String
         let content: String
+        let snoozeCount: Int
+        let originalTriggerAt: String
     }
 
     // MARK: - 对外入口
@@ -81,7 +84,12 @@ final class AionAlarmKit {
         var removed = 0
 
         // ③ 服务器上已经没有的（已触发 / 被徐聿取消）→ 撤销手机里的系统闹钟
+        //    但尚未到期的离线本地「再睡 10 分钟」闹钟保留，避免弱网/未同步完成时误撤
+        let nowTs = Date().timeIntervalSince1970
         for (sid, info) in known where !activeIds.contains(sid) {
+            if sid.hasPrefix("local_snooze_"), let ts = info["ts"] as? Double, ts > nowTs - 15 {
+                continue
+            }
             if let s = info["uuid"] as? String, let u = UUID(uuidString: s) {
                 try? AlarmManager.shared.cancel(id: u)
                 removed += 1
@@ -134,8 +142,21 @@ final class AionAlarmKit {
             }
             let uuid = UUID()
             do {
-                try await scheduleSystemAlarm(uuid: uuid, date: date, title: item.content)
-                known[item.id] = ["uuid": uuid.uuidString, "ts": ts, "title": item.content]
+                try await scheduleSystemAlarm(
+                    uuid: uuid,
+                    date: date,
+                    title: item.content,
+                    scheduleId: item.id,
+                    snoozeCount: item.snoozeCount,
+                    originalTriggerAt: item.originalTriggerAt.isEmpty ? item.triggerAt : item.originalTriggerAt
+                )
+                known[item.id] = [
+                    "uuid": uuid.uuidString,
+                    "ts": ts,
+                    "title": item.content,
+                    "snoozeCount": item.snoozeCount,
+                    "originalTriggerAt": item.originalTriggerAt.isEmpty ? item.triggerAt : item.originalTriggerAt,
+                ]
                 added += 1
             } catch {
                 AionLogger.shared.log("alarm schedule FAILED id=\(item.id): \(error.localizedDescription)")
@@ -189,33 +210,138 @@ final class AionAlarmKit {
         return ["cancelled": n]
     }
 
+    /// 锁屏 / 手表点击「再睡 10 分钟」：先通知服务器记录赖床并生成顺延闹钟；
+    /// 离线或超时时直接在本地排一颗系统真闹钟兜底，保证一定再震。
+    func handleLockScreenSnooze(
+        scheduleId: String,
+        title: String,
+        minutes: Int,
+        snoozeCount: Int,
+        originalTriggerAt: String
+    ) async {
+        let safeMinutes = max(1, min(minutes, 60))
+        let shownTitle = title.isEmpty ? "闹铃" : title
+        let orig = originalTriggerAt.isEmpty ? Self.formatTrigger(Date()) : originalTriggerAt
+
+        var known = loadScheduled()
+        if !scheduleId.isEmpty, let oldInfo = known[scheduleId],
+           let s = oldInfo["uuid"] as? String, let u = UUID(uuidString: s) {
+            try? AlarmManager.shared.cancel(id: u)
+            known.removeValue(forKey: scheduleId)
+        }
+
+        if let synced = await postSnoozeToServer(
+            scheduleId: scheduleId,
+            title: shownTitle,
+            minutes: safeMinutes,
+            snoozeCount: snoozeCount,
+            originalTriggerAt: orig
+        ), let nextDate = Self.parseTrigger(synced.triggerAt), nextDate.timeIntervalSinceNow > 5 {
+            let uuid = UUID()
+            do {
+                try await scheduleSystemAlarm(
+                    uuid: uuid,
+                    date: nextDate,
+                    title: synced.content,
+                    scheduleId: synced.id,
+                    snoozeCount: synced.snoozeCount,
+                    originalTriggerAt: synced.originalTriggerAt
+                )
+                known[synced.id] = [
+                    "uuid": uuid.uuidString,
+                    "ts": nextDate.timeIntervalSince1970,
+                    "title": synced.content,
+                    "snoozeCount": synced.snoozeCount,
+                    "originalTriggerAt": synced.originalTriggerAt,
+                ]
+                saveScheduled(known)
+                AionLogger.shared.log("alarm lock snooze synced id=\(synced.id) count=\(synced.snoozeCount) at=\(synced.triggerAt)")
+                Task { await AionLogger.shared.flush() }
+                return
+            } catch {
+                AionLogger.shared.log("alarm lock snooze schedule synced FAILED: \(error.localizedDescription)")
+            }
+        }
+
+        // 离线 / 超时兜底：直接本地顺延 N 分钟
+        let fallbackDate = Date().addingTimeInterval(Double(safeMinutes) * 60)
+        let localId = "local_snooze_\(UUID().uuidString)"
+        let nextCount = max(0, snoozeCount) + 1
+        let uuid = UUID()
+        do {
+            try await scheduleSystemAlarm(
+                uuid: uuid,
+                date: fallbackDate,
+                title: shownTitle,
+                scheduleId: localId,
+                snoozeCount: nextCount,
+                originalTriggerAt: orig
+            )
+            known[localId] = [
+                "uuid": uuid.uuidString,
+                "ts": fallbackDate.timeIntervalSince1970,
+                "title": shownTitle,
+                "snoozeCount": nextCount,
+                "originalTriggerAt": orig,
+                "localOnly": true,
+            ]
+            saveScheduled(known)
+            AionLogger.shared.log("alarm lock snooze offline fallback id=\(localId) count=\(nextCount)")
+        } catch {
+            AionLogger.shared.log("alarm lock snooze fallback FAILED: \(error.localizedDescription)")
+        }
+        Task { await AionLogger.shared.flush() }
+    }
+
     // MARK: - 系统闹钟
 
-    private func scheduleSystemAlarm(uuid: UUID, date: Date, title: String) async throws {
+    private func scheduleSystemAlarm(
+        uuid: UUID,
+        date: Date,
+        title: String,
+        scheduleId: String,
+        snoozeCount: Int,
+        originalTriggerAt: String
+    ) async throws {
         // ⚠️ 文案一律走**字符串插值**：AlarmKit 这几个 title/text 参数 Apple 文档没写死
         //    类型（String / LocalizedStringResource / Text 都可能），而三者都能由字符串
         //    插值字面量构造 —— 插值写法三种类型下都能编过，省掉一轮 CI 试错。
-        let shown = title.isEmpty ? "闹铃" : title
+        let baseTitle = title.isEmpty ? "闹铃" : title
+        let shown = snoozeCount > 0 ? "\(baseTitle)（第\(snoozeCount + 1)次）" : baseTitle
         let alert = AlarmPresentation.Alert(
             title: "\(shown)",
             stopButton: AlarmButton(
                 text: "\("停止")",
                 textColor: .white,
                 systemImageName: "stop.fill"
-            )
+            ),
+            secondaryButton: AlarmButton(
+                text: "\("再睡 10 分钟")",
+                textColor: .white,
+                systemImageName: "moon.zzz.fill"
+            ),
+            secondaryButtonBehavior: .custom
         )
-        // countdown / paused 传 nil：**不做倒计时**，所以不需要 Live Activity 扩展
+        // countdown / paused 传 nil：**不做倒计时**，所以不需要 Live Activity 扩展；
+        // 赖床由 secondaryIntent（SnoozeAlarmIntent）接管，点击直接重新排一颗 10 分钟后的真闹钟。
         let presentation = AlarmPresentation(alert: alert, countdown: nil, paused: nil)
         let attributes = AlarmAttributes<AionAlarmMetadata>(
             presentation: presentation,
             metadata: nil,
             tintColor: .blue
         )
+        let secondaryIntent = SnoozeAlarmIntent(
+            scheduleId: scheduleId,
+            alarmTitle: baseTitle,
+            snoozeMinutes: 10,
+            snoozeCount: snoozeCount,
+            originalTriggerAt: originalTriggerAt
+        )
         let configuration = AlarmManager.AlarmConfiguration.alarm(
             schedule: .fixed(date),
             attributes: attributes,
             stopIntent: nil,
-            secondaryIntent: nil,
+            secondaryIntent: secondaryIntent,
             sound: .default
         )
         _ = try await AlarmManager.shared.schedule(id: uuid, configuration: configuration)
@@ -223,6 +349,52 @@ final class AionAlarmKit {
     }
 
     // MARK: - 服务器
+
+    private func postSnoozeToServer(
+        scheduleId: String,
+        title: String,
+        minutes: Int,
+        snoozeCount: Int,
+        originalTriggerAt: String
+    ) async -> ServerAlarm? {
+        let targetId = scheduleId.isEmpty ? "lock_snooze" : scheduleId
+        let encodedId = targetId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetId
+        let url = APIClient.shared.url(for: "/api/schedules/\(encodedId)/snooze")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token = APIClient.shared.currentToken {
+            request.setValue(token, forHTTPHeaderField: "X-Aion-Token")
+        }
+        let body: [String: Any] = [
+            "minutes": minutes,
+            "source": "ios_lock",
+            "title": title,
+            "snooze_count": snoozeCount,
+            "original_trigger_at": originalTriggerAt,
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: request)
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return nil
+            }
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let item = json["item"] as? [String: Any],
+                  let id = item["id"] as? String,
+                  let at = item["trigger_at"] as? String else {
+                return nil
+            }
+            let content = (item["content"] as? String) ?? title
+            let count = (item["snooze_count"] as? Int) ?? (snoozeCount + 1)
+            let orig = (item["original_trigger_at"] as? String) ?? originalTriggerAt
+            return ServerAlarm(id: id, triggerAt: at, content: content, snoozeCount: count, originalTriggerAt: orig)
+        } catch {
+            AionLogger.shared.log("alarm snooze post failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
 
     /// 返回 nil = 拉取失败（调用方据此跳过撤销步骤）
     private func fetchActiveAlarms() async -> [ServerAlarm]? {
@@ -247,7 +419,13 @@ final class AionAlarmKit {
                 guard (row["type"] as? String) == "alarm",
                       let id = row["id"] as? String,
                       let at = row["trigger_at"] as? String else { return nil }
-                return ServerAlarm(id: id, triggerAt: at, content: (row["content"] as? String) ?? "")
+                return ServerAlarm(
+                    id: id,
+                    triggerAt: at,
+                    content: (row["content"] as? String) ?? "",
+                    snoozeCount: (row["snooze_count"] as? Int) ?? 0,
+                    originalTriggerAt: (row["original_trigger_at"] as? String) ?? ""
+                )
             }
         } catch {
             AionLogger.shared.log("alarm fetch failed: \(error.localizedDescription)")
@@ -262,6 +440,14 @@ final class AionAlarmKit {
         fmt.timeZone = .current
         fmt.dateFormat = "yyyy-MM-dd HH:mm"
         return fmt.date(from: raw.trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func formatTrigger(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = .current
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        return fmt.string(from: date)
     }
 
     private static func describe(_ date: Date) -> String {
@@ -298,4 +484,59 @@ final class AionAlarmKit {
 func syncSystemAlarms(reason: String, quiet: Bool = false) {
     guard #available(iOS 26.0, *) else { return }
     Task { await AionAlarmKit.shared.sync(reason: reason, quiet: quiet) }
+}
+
+@available(iOS 26.0, *)
+struct SnoozeAlarmIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "再睡 10 分钟"
+    static var description: IntentDescription = IntentDescription("将闹铃延后 10 分钟并同步记录赖床")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Schedule ID")
+    var scheduleId: String
+
+    @Parameter(title: "Title")
+    var alarmTitle: String
+
+    @Parameter(title: "Snooze Minutes")
+    var snoozeMinutes: Int
+
+    @Parameter(title: "Snooze Count")
+    var snoozeCount: Int
+
+    @Parameter(title: "Original Trigger")
+    var originalTriggerAt: String
+
+    init() {
+        self.scheduleId = ""
+        self.alarmTitle = ""
+        self.snoozeMinutes = 10
+        self.snoozeCount = 0
+        self.originalTriggerAt = ""
+    }
+
+    init(
+        scheduleId: String,
+        alarmTitle: String,
+        snoozeMinutes: Int = 10,
+        snoozeCount: Int = 0,
+        originalTriggerAt: String = ""
+    ) {
+        self.scheduleId = scheduleId
+        self.alarmTitle = alarmTitle
+        self.snoozeMinutes = snoozeMinutes
+        self.snoozeCount = snoozeCount
+        self.originalTriggerAt = originalTriggerAt
+    }
+
+    func perform() async throws -> some IntentResult {
+        await AionAlarmKit.shared.handleLockScreenSnooze(
+            scheduleId: scheduleId,
+            title: alarmTitle,
+            minutes: snoozeMinutes,
+            snoozeCount: snoozeCount,
+            originalTriggerAt: originalTriggerAt
+        )
+        return .result()
+    }
 }
