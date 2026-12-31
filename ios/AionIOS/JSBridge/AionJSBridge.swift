@@ -66,6 +66,11 @@ final class AionJSBridge {
             }
             return new _WS(u, p);
           };
+          window.WebSocket.CONNECTING = _WS.CONNECTING;
+          window.WebSocket.OPEN = _WS.OPEN;
+          window.WebSocket.CLOSING = _WS.CLOSING;
+          window.WebSocket.CLOSED = _WS.CLOSED;
+          window.WebSocket.prototype = _WS.prototype;
         }
       } catch(eTok) {}
       // Aion 页面全同源：桥状态统一挂 top window，跨 frame 共享 pending/缓存/事件。
