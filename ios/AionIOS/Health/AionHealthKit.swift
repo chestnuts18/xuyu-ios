@@ -107,6 +107,9 @@ final class AionHealthKit: ObservableObject {
         all.append(standHourType)
         all.append(HKSeriesType.heartbeat())
         all.append(HKObjectType.workoutType())
+        if #available(iOS 18.0, *) {
+            all.append(HKObjectType.stateOfMindType())
+        }
         // 授权容错（2026-08-18）：任一类别已授权即视为可用，只传已授权的类型；
         // 旧逻辑要求 14 类全开，缺一类整个上传循环空转
         let granted = all.filter { store.authorizationStatus(for: $0) == .sharingAuthorized }
@@ -126,6 +129,9 @@ final class AionHealthKit: ObservableObject {
         read.insert(standHourType)
         read.insert(HKSeriesType.heartbeat())
         read.insert(HKObjectType.workoutType())
+        if #available(iOS 18.0, *) {
+            read.insert(HKObjectType.stateOfMindType())
+        }
         AionLogger.shared.log("hk requestAuth begin, types=\(read.count)")
         do {
             try await store.requestAuthorization(toShare: [], read: read)
@@ -150,6 +156,9 @@ final class AionHealthKit: ObservableObject {
         observed.insert(sleepType)
         observed.insert(standHourType)
         observed.insert(HKObjectType.workoutType())
+        if #available(iOS 18.0, *) {
+            observed.insert(HKObjectType.stateOfMindType())
+        }
         for type in observed {
             let query = HKObserverQuery(sampleType: type, predicate: nil) { [weak self] _, _, error in
                 guard error == nil else { return }
@@ -186,6 +195,7 @@ final class AionHealthKit: ObservableObject {
         await uploadSleep(window: 24 * 3600)
         await uploadStandHours(window: 24 * 3600)
         await uploadHeartbeatRMSSD(window: 24 * 3600)
+        await uploadStateOfMind(window: 72 * 3600)
         await uploadWorkouts(window: 72 * 3600)
         await uploadTodayTotals()
         AionLogger.shared.log("hk upload cycle end, lastInfo=\(lastUploadInfo)")
@@ -508,6 +518,33 @@ final class AionHealthKit: ObservableObject {
                 "source": "aion_ios",
                 "metadata": ["beat_pairs": sqDiffs.count],
             ])
+            let validRRs = rrIntervals.filter { $0.valid }.map { $0.rr }
+            if validRRs.count >= 12,
+               let minRR = validRRs.min(),
+               let maxRR = validRRs.max() {
+                let mxDMn = maxRR - minRR
+                if mxDMn >= 0.02 {
+                    var bins: [Int: Int] = [:]
+                    for rr in validRRs {
+                        let b = Int(floor(rr / 0.05))
+                        bins[b, default: 0] += 1
+                    }
+                    if let (bestBin, bestCount) = bins.max(by: { $0.value < $1.value }) {
+                        let mo = max(0.30, (Double(bestBin) + 0.5) * 0.05)
+                        let amoPct = (Double(bestCount) / Double(validRRs.count)) * 100.0
+                        let rawSI = amoPct / (2.0 * mo * mxDMn)
+                        let clampedSI = (min(1500.0, max(5.0, rawSI)) * 10.0).rounded() / 10.0
+                        metrics.append([
+                            "type": "baevsky_si",
+                            "value": clampedSI,
+                            "unit": "index",
+                            "recorded_at": sample.endDate.timeIntervalSince1970,
+                            "source": "aion_ios",
+                            "metadata": ["beat_count": validRRs.count],
+                        ])
+                    }
+                }
+            }
             uploadedIds.append(sample.uuid.uuidString)
         }
 
@@ -552,6 +589,51 @@ final class AionHealthKit: ObservableObject {
                 lock.unlock()
             }
             store.execute(query)
+        }
+    }
+
+    // MARK: - 苹果健康心理状态同步（HKStateOfMind → state_of_mind）
+
+    private func uploadStateOfMind(window: TimeInterval) async {
+        guard #available(iOS 18.0, *) else { return }
+        let somType = HKObjectType.stateOfMindType()
+        let end = Date()
+        let start = end.addingTimeInterval(-window)
+        let samples: [HKStateOfMind] = await withCheckedContinuation { continuation in
+            let predicate = HKQuery.predicateForSamples(
+                withStart: start, end: end, options: .strictStartDate
+            )
+            let query = HKSampleQuery(
+                sampleType: somType,
+                predicate: predicate,
+                limit: HKObjectQueryNoLimit,
+                sortDescriptors: nil
+            ) { _, rows, _ in
+                continuation.resume(returning: (rows as? [HKStateOfMind]) ?? [])
+            }
+            store.execute(query)
+        }
+
+        let fresh = samples.filter { uploadedUUIDTimestamps[$0.uuid.uuidString] == nil }
+        guard !fresh.isEmpty else { return }
+
+        let metrics: [[String: Any]] = fresh.map { s in
+            [
+                "type": "state_of_mind",
+                "value": (s.valence * 1000.0).rounded() / 1000.0,
+                "unit": "valence",
+                "recorded_at": s.endDate.timeIntervalSince1970,
+                "source": "aion_ios",
+                "metadata": [
+                    "kind": s.kind == .dailyMood ? "daily" : "momentary",
+                    "labels": s.labels.map { String(describing: $0) },
+                    "associations": s.associations.map { String(describing: $0) },
+                ],
+            ]
+        }
+        if await AionHealthUploader.shared.upload(metrics: metrics) {
+            recordUploadedUUIDs(fresh.map { $0.uuid.uuidString })
+            AionLogger.shared.log("hk stateOfMind uploaded: \(metrics.count)")
         }
     }
 
