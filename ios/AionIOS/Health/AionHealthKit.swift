@@ -75,6 +75,7 @@ final class AionHealthKit: ObservableObject {
         HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierStairSpeedUp"),
         HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierStairSpeedDown"),
         HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances"),
+        HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifierAppleSleepingWristTemperature"),
     ]
 
     private let sleepType: HKCategoryType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis)!
@@ -104,6 +105,7 @@ final class AionHealthKit: ObservableObject {
         }
         all.append(sleepType)
         all.append(standHourType)
+        all.append(HKSeriesType.heartbeat())
         all.append(HKObjectType.workoutType())
         // 授权容错（2026-08-18）：任一类别已授权即视为可用，只传已授权的类型；
         // 旧逻辑要求 14 类全开，缺一类整个上传循环空转
@@ -122,6 +124,7 @@ final class AionHealthKit: ObservableObject {
         }
         read.insert(sleepType)
         read.insert(standHourType)
+        read.insert(HKSeriesType.heartbeat())
         read.insert(HKObjectType.workoutType())
         AionLogger.shared.log("hk requestAuth begin, types=\(read.count)")
         do {
@@ -182,6 +185,7 @@ final class AionHealthKit: ObservableObject {
         await uploadQuantities(infrequentTypes, window: 24 * 3600)
         await uploadSleep(window: 24 * 3600)
         await uploadStandHours(window: 24 * 3600)
+        await uploadHeartbeatRMSSD(window: 24 * 3600)
         await uploadWorkouts(window: 72 * 3600)
         await uploadTodayTotals()
         AionLogger.shared.log("hk upload cycle end, lastInfo=\(lastUploadInfo)")
@@ -441,6 +445,116 @@ final class AionHealthKit: ObservableObject {
         }
     }
 
+    // MARK: - 原始心跳间期 RMSSD（HKHeartbeatSeriesSample → hrv_rmssd，2026-12-31）
+
+    private func uploadHeartbeatRMSSD(window: TimeInterval) async {
+        let end = Date()
+        let start = end.addingTimeInterval(-window)
+        let hbType = HKSeriesType.heartbeat()
+        let samples: [HKHeartbeatSeriesSample] = await withCheckedContinuation { continuation in
+            let predicate = HKQuery.predicateForSamples(
+                withStart: start, end: end, options: .strictStartDate
+            )
+            let query = HKSampleQuery(
+                sampleType: hbType, predicate: predicate, limit: HKObjectQueryNoLimit, sortDescriptors: nil
+            ) { _, rows, _ in
+                continuation.resume(returning: (rows as? [HKHeartbeatSeriesSample]) ?? [])
+            }
+            store.execute(query)
+        }
+
+        let fresh = samples.filter { uploadedUUIDTimestamps[$0.uuid.uuidString] == nil }
+        guard !fresh.isEmpty else { return }
+
+        var metrics: [[String: Any]] = []
+        var uploadedIds: [String] = []
+        var skipIds: [String] = []
+
+        for sample in fresh {
+            let beats = await fetchHeartbeatOffsets(for: sample)
+            guard beats.count >= 12 else {
+                skipIds.append(sample.uuid.uuidString)
+                continue
+            }
+            let sorted = beats.sorted { $0.time < $1.time }
+            var rrIntervals: [(rr: Double, valid: Bool)] = []
+            rrIntervals.reserveCapacity(sorted.count - 1)
+            for idx in 1..<sorted.count {
+                let dt = sorted[idx].time - sorted[idx - 1].time
+                let valid = !sorted[idx].precededByGap && dt >= 0.30 && dt <= 2.00
+                rrIntervals.append((dt, valid))
+            }
+            var sqDiffs: [Double] = []
+            for idx in 1..<rrIntervals.count {
+                let prev = rrIntervals[idx - 1]
+                let cur = rrIntervals[idx]
+                guard prev.valid, cur.valid else { continue }
+                let relJump = abs(cur.rr - prev.rr) / max(prev.rr, 0.30)
+                guard relJump <= 0.20 else { continue }
+                let diffMs = (cur.rr - prev.rr) * 1000.0
+                sqDiffs.append(diffMs * diffMs)
+            }
+            guard sqDiffs.count >= 10 else {
+                skipIds.append(sample.uuid.uuidString)
+                continue
+            }
+            let rawRmssd = sqrt(sqDiffs.reduce(0.0, +) / Double(sqDiffs.count))
+            let rmssd = (min(300.0, max(5.0, rawRmssd)) * 10.0).rounded() / 10.0
+            metrics.append([
+                "type": "hrv_rmssd",
+                "value": rmssd,
+                "unit": "ms",
+                "recorded_at": sample.endDate.timeIntervalSince1970,
+                "source": "aion_ios",
+                "metadata": ["beat_pairs": sqDiffs.count],
+            ])
+            uploadedIds.append(sample.uuid.uuidString)
+        }
+
+        if !skipIds.isEmpty {
+            recordUploadedUUIDs(skipIds)
+        }
+        guard !metrics.isEmpty else { return }
+        if await AionHealthUploader.shared.upload(metrics: metrics) {
+            recordUploadedUUIDs(uploadedIds)
+            AionLogger.shared.log("hk rmssd uploaded: \(metrics.count) series")
+        }
+    }
+
+    private func fetchHeartbeatOffsets(
+        for sample: HKHeartbeatSeriesSample
+    ) async -> [(time: TimeInterval, precededByGap: Bool)] {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var finished = false
+            var collected: [(time: TimeInterval, precededByGap: Bool)] = []
+            let query = HKHeartbeatSeriesQuery(heartbeatSeries: sample) { _, timeSinceSeriesStart, precededByGap, done, error in
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    return
+                }
+                if error != nil {
+                    finished = true
+                    let out = collected
+                    lock.unlock()
+                    continuation.resume(returning: out)
+                    return
+                }
+                collected.append((timeSinceSeriesStart, precededByGap))
+                if done {
+                    finished = true
+                    let out = collected
+                    lock.unlock()
+                    continuation.resume(returning: out)
+                    return
+                }
+                lock.unlock()
+            }
+            store.execute(query)
+        }
+    }
+
     /// 按写入时间 FIFO 淘汰最老的 UUID（替代按字符串字典序淘汰导致旧样本反复重传的 bug）
     private func recordUploadedUUIDs(_ uuids: [String]) {
         let now = Date().timeIntervalSince1970
@@ -565,6 +679,7 @@ final class AionHealthKit: ObservableObject {
         case "HKQuantityTypeIdentifierStairSpeedUp": return "stair_speed_up"
         case "HKQuantityTypeIdentifierStairSpeedDown": return "stair_speed_down"
         case "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances": return "breathing_disturbances"
+        case "HKQuantityTypeIdentifierAppleSleepingWristTemperature": return "apple_sleeping_wrist_temperature"
         default: return nil
         }
     }
@@ -610,6 +725,7 @@ final class AionHealthKit: ObservableObject {
         case "HKQuantityTypeIdentifierTimeInDaylight": return "min"
         case "HKQuantityTypeIdentifierStairSpeedUp", "HKQuantityTypeIdentifierStairSpeedDown": return "m/s"
         case "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances": return "count"
+        case "HKQuantityTypeIdentifierAppleSleepingWristTemperature": return "degC"
         default: return nil
         }
     }
@@ -687,6 +803,8 @@ final class AionHealthKit: ObservableObject {
             return HKUnit.meter().unitDivided(by: .second())
         case "HKQuantityTypeIdentifierAppleSleepingBreathingDisturbances":
             return .count()
+        case "HKQuantityTypeIdentifierAppleSleepingWristTemperature":
+            return .degreeCelsius()
         default:
             return nil
         }
